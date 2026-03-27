@@ -1,0 +1,359 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include "BluetoothSerial.h"
+#include "DHT.h"
+
+BluetoothSerial SerialBT;
+
+// LCD
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// DHT22
+#define DHTPIN 4
+#define DHTTYPE DHT22
+DHT dht(DHTPIN, DHTTYPE);
+
+// Pins
+#define FIRE_SENSOR   5
+#define RELAY_MAIN    18
+#define RELAY_FAN     19
+#define BUZZER        23
+#define VOLTAGE_PIN   34
+#define CURRENT_PIN   35
+#define POT_PIN       36
+
+// false = use real voltage sensor
+bool demoMode = false;
+
+// -------- SETTINGS --------
+float voltageFactor = 5.0;      // adjust if your voltage divider differs
+
+// ACS712 settings
+float currentOffset = 1.65;     // auto-calibrated
+float sensitivity   = 0.185;    // ACS712-5A
+// float sensitivity = 0.100;   // ACS712-20A
+// float sensitivity = 0.066;   // ACS712-30A
+
+float maxCurrent = 5.0;
+
+// Battery limits
+float minVolt = 6.0;
+float maxVolt = 8.0;
+
+// Thresholds
+float batteryDetectThreshold = 0.5;
+float currentNoiseThreshold  = 0.03;   // below this treat as zero
+
+// DHT storage
+float lastValidTemp = 25.0;
+float lastValidHum  = 50.0;
+
+// Debug
+float lastSensorMin = 0.0;
+float lastSensorMax = 0.0;
+float lastSensorMid = 0.0;
+float lastCurrentRaw = 0.0;
+
+// ---------------- FUNCTIONS ----------------
+
+float readADCVoltage(int pin, int samples = 50) {
+  long total = 0;
+  for (int i = 0; i < samples; i++) {
+    total += analogRead(pin);
+    delayMicroseconds(200);
+  }
+  float raw = total / (float)samples;
+  return (raw / 4095.0) * 3.3;
+}
+
+void calibrateCurrentSensor() {
+  Serial.println("======================================");
+  Serial.println("Calibrating current sensor...");
+  Serial.println("IMPORTANT: Keep load OFF during calibration");
+  delay(3000);
+
+  const int samples = 1000;
+  long total = 0;
+  int minAdc = 4095;
+  int maxAdc = 0;
+
+  for (int i = 0; i < samples; i++) {
+    int adc = analogRead(CURRENT_PIN);
+    total += adc;
+
+    if (adc < minAdc) minAdc = adc;
+    if (adc > maxAdc) maxAdc = adc;
+
+    delayMicroseconds(300);
+  }
+
+  float avgAdc = total / (float)samples;
+  currentOffset = (avgAdc / 4095.0) * 3.3;
+
+  Serial.print("ADC Min      : "); Serial.println(minAdc);
+  Serial.print("ADC Max      : "); Serial.println(maxAdc);
+  Serial.print("ADC Avg      : "); Serial.println(avgAdc, 2);
+  Serial.print("Offset (V)   : "); Serial.println(currentOffset, 4);
+  Serial.println("Calibration complete");
+  Serial.println("======================================");
+}
+
+float getRealVoltage() {
+  float v = readADCVoltage(VOLTAGE_PIN, 80) * voltageFactor;
+  if (v < batteryDetectThreshold) return 0.0;
+  return v;
+}
+
+float getSimVoltage() {
+  float v = readADCVoltage(POT_PIN, 80);
+  return (v / 3.3) * 8.4;
+}
+
+// RMS current measurement for ACS712
+float getCurrentRMS() {
+  const int samples = 1200;   // enough to capture AC waveform
+  long sumSq = 0;
+
+  int minAdc = 4095;
+  int maxAdc = 0;
+  long totalAdc = 0;
+
+  for (int i = 0; i < samples; i++) {
+    int adc = analogRead(CURRENT_PIN);
+
+    if (adc < minAdc) minAdc = adc;
+    if (adc > maxAdc) maxAdc = adc;
+    totalAdc += adc;
+
+    float voltage = (adc / 4095.0) * 3.3;
+    float diff = voltage - currentOffset;   // deviation from zero-current offset
+    float instantCurrent = diff / sensitivity;
+
+    sumSq += (long)(instantCurrent * instantCurrent * 1000000.0); 
+    delayMicroseconds(200);
+  }
+
+  float meanSq = (sumSq / (float)samples) / 1000000.0;
+  float currentRMS = sqrt(meanSq);
+
+  lastSensorMin = (minAdc / 4095.0) * 3.3;
+  lastSensorMax = (maxAdc / 4095.0) * 3.3;
+  lastSensorMid = ((totalAdc / (float)samples) / 4095.0) * 3.3;
+  lastCurrentRaw = currentRMS;
+
+  if (currentRMS < currentNoiseThreshold) currentRMS = 0.0;
+
+  return currentRMS;
+}
+
+bool readDHTSafe(float &temp, float &hum) {
+  for (int i = 0; i < 3; i++) {
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+
+    if (!isnan(t) && !isnan(h) && t > -20 && t < 80 && h >= 0 && h <= 100) {
+      lastValidTemp = t;
+      lastValidHum  = h;
+      temp = t;
+      hum = h;
+      return true;
+    }
+    delay(200);
+  }
+
+  temp = lastValidTemp;
+  hum  = lastValidHum;
+  return false;
+}
+
+void showStartup() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("EV BMS READY");
+  lcd.setCursor(0, 1);
+  lcd.print("REAL MODE");
+  delay(1500);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Calibrating...");
+  lcd.setCursor(0, 1);
+  lcd.print("Current Sensor");
+}
+
+// ---------------- SETUP ----------------
+
+void setup() {
+  Serial.begin(115200);
+  SerialBT.begin("EV_BMS");
+
+  lcd.init();
+  lcd.backlight();
+
+  dht.begin();
+
+  pinMode(FIRE_SENSOR, INPUT);
+  pinMode(RELAY_MAIN, OUTPUT);
+  pinMode(RELAY_FAN, OUTPUT);
+  pinMode(BUZZER, OUTPUT);
+
+  digitalWrite(RELAY_MAIN, LOW);
+  digitalWrite(RELAY_FAN, LOW);
+  digitalWrite(BUZZER, LOW);
+
+  analogReadResolution(12);
+
+  showStartup();
+  calibrateCurrentSensor();
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("System Ready");
+  lcd.setCursor(0, 1);
+  lcd.print("Temp on LCD");
+  delay(1500);
+}
+
+// ---------------- LOOP ----------------
+
+void loop() {
+  if (Serial.available()) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    cmd.toLowerCase();
+
+    if (cmd == "demo") {
+      demoMode = true;
+      Serial.println("Switched to DEMO MODE");
+    }
+    else if (cmd == "real") {
+      demoMode = false;
+      Serial.println("Switched to REAL MODE");
+    }
+    else if (cmd == "cal") {
+      calibrateCurrentSensor();
+      Serial.println("Current sensor recalibrated");
+    }
+  }
+
+  int fire = digitalRead(FIRE_SENSOR);
+
+  float temp = 0, hum = 0;
+  bool dhtOk = readDHTSafe(temp, hum);
+
+  float realVoltage = getRealVoltage();
+  float simVoltage  = getSimVoltage();
+  float voltage     = demoMode ? simVoltage : realVoltage;
+
+  float current = getCurrentRMS();
+
+  float batteryPercent = 0;
+  if (voltage > 0) {
+    batteryPercent = ((voltage - minVolt) / (maxVolt - minVolt)) * 100.0;
+    batteryPercent = constrain(batteryPercent, 0, 100);
+  }
+
+  bool fireAlert    = (fire == LOW);
+  bool overCurrent  = (current > maxCurrent);
+  bool underVoltage = (voltage > 0 && voltage < minVolt);
+  bool overVoltage  = (voltage > maxVolt);
+  bool noBattery    = (voltage == 0);
+
+  // -------- CONTROL LOGIC --------
+  if (fireAlert) {
+    digitalWrite(RELAY_MAIN, LOW);
+    digitalWrite(RELAY_FAN, HIGH);
+    digitalWrite(BUZZER, HIGH);
+  }
+  else if (underVoltage || overVoltage || overCurrent) {
+    digitalWrite(RELAY_MAIN, LOW);
+    digitalWrite(RELAY_FAN, HIGH);
+    digitalWrite(BUZZER, HIGH);
+  }
+  else if (noBattery) {
+    digitalWrite(RELAY_MAIN, LOW);
+    digitalWrite(RELAY_FAN, LOW);
+    digitalWrite(BUZZER, LOW);
+  }
+  else {
+    digitalWrite(RELAY_MAIN, HIGH);
+    digitalWrite(RELAY_FAN, LOW);
+    digitalWrite(BUZZER, LOW);
+  }
+
+  // -------- LCD --------
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("V:");
+  lcd.print(voltage, 1);
+  lcd.print(" I:");
+  lcd.print(current, 2);
+
+  lcd.setCursor(0, 1);
+  lcd.print("T:");
+  lcd.print(temp, 1);
+  lcd.print((char)223);
+  lcd.print("C ");
+
+  if (fireAlert) lcd.print("F!");
+  else if (underVoltage) lcd.print("UV");
+  else if (overVoltage) lcd.print("OV");
+  else if (overCurrent) lcd.print("OC");
+  else if (!dhtOk) lcd.print("D!");
+  else lcd.print("OK");
+
+  // -------- BLUETOOTH --------
+  String btData = "Mode:";
+  btData += demoMode ? "DEMO " : "REAL ";
+  btData += "Volt:" + String(voltage, 2);
+  btData += " Curr:" + String(current, 2);
+  btData += " Temp:" + String(temp, 1);
+  btData += " Hum:" + String(hum, 1);
+  btData += " Bat:" + String(batteryPercent, 0) + "%";
+
+  if (fireAlert) btData += " FIRE!";
+  if (underVoltage) btData += " UV!";
+  if (overVoltage) btData += " OV!";
+  if (overCurrent) btData += " OC!";
+  if (noBattery) btData += " NO_BAT!";
+  if (!dhtOk) btData += " DHT_ERR!";
+
+  SerialBT.println(btData);
+
+  // -------- SERIAL MONITOR --------
+  Serial.println("------------------------------------------------");
+  Serial.print("Mode         : "); Serial.println(demoMode ? "DEMO" : "REAL");
+  Serial.print("Real Voltage : "); Serial.println(realVoltage, 3);
+  Serial.print("Sim Voltage  : "); Serial.println(simVoltage, 3);
+  Serial.print("Used Voltage : "); Serial.println(voltage, 3);
+
+  Serial.print("Offset (V)   : "); Serial.println(currentOffset, 4);
+  Serial.print("Sensor Min   : "); Serial.println(lastSensorMin, 4);
+  Serial.print("Sensor Mid   : "); Serial.println(lastSensorMid, 4);
+  Serial.print("Sensor Max   : "); Serial.println(lastSensorMax, 4);
+  Serial.print("Current RMS  : "); Serial.println(current, 4);
+
+  Serial.print("Temp         : "); Serial.println(temp, 2);
+  Serial.print("Humidity     : "); Serial.println(hum, 2);
+  Serial.print("Battery %    : "); Serial.println(batteryPercent, 0);
+  Serial.print("DHT Status   : "); Serial.println(dhtOk ? "OK" : "ERROR / LAST VALUE USED");
+
+  Serial.print("Fire Alert   : "); Serial.println(fireAlert ? "YES" : "NO");
+  Serial.print("UnderVolt    : "); Serial.println(underVoltage ? "YES" : "NO");
+  Serial.print("OverVolt     : "); Serial.println(overVoltage ? "YES" : "NO");
+  Serial.print("OverCurrent  : "); Serial.println(overCurrent ? "YES" : "NO");
+  Serial.print("No Battery   : "); Serial.println(noBattery ? "YES" : "NO");
+
+  Serial.print("Relay Main   : ");
+  Serial.println(digitalRead(RELAY_MAIN) == HIGH ? "ON (Load ON)" : "OFF (Load OFF)");
+
+  Serial.print("Relay Fan    : ");
+  Serial.println(digitalRead(RELAY_FAN) == HIGH ? "ON (Fan ON)" : "OFF (Fan OFF)");
+
+  Serial.print("Buzzer       : ");
+  Serial.println(digitalRead(BUZZER) ? "ON" : "OFF");
+
+  Serial.println("------------------------------------------------");
+
+  delay(1000);
+}
